@@ -1,0 +1,56 @@
+---
+- name: Collect installed application status from Windows servers
+  hosts: all
+  gather_facts: false
+
+  vars:
+    ansible_connection: winrm
+    ansible_winrm_server_cert_validation: ignore
+    ansible_winrm_scheme: http
+    ansible_become: false
+    ansible_winrm_transport: basic
+    ansible_port: 5985
+
+    target_app_name: "Trend Micro Deep Security Agent"
+    installapp_csv_path: "/data/ansible/file/check_result/win_installapp.csv"
+
+  tasks:
+    - name: Collect target application from uninstall registry
+      win_shell: |
+        $ErrorActionPreference = "Stop"
+        $targetAppName = "{{ target_app_name }}"
+        $registryPaths = @(
+          "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+          "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+        )
+
+        $apps = Get-ItemProperty -Path $registryPaths -ErrorAction SilentlyContinue |
+          Where-Object { $_.DisplayName -like "*$targetAppName*" } |
+          Sort-Object DisplayName, DisplayVersion -Unique
+
+        if ($apps) {
+          $apps | ForEach-Object {
+            "{0},{1}" -f $_.DisplayName, $_.DisplayVersion
+          }
+        } else {
+          "none,none"
+        }
+      register: installed_app_result
+      changed_when: false
+
+    - name: Build CSV rows
+      set_fact:
+        installapp_rows: "{{ installed_app_result.stdout_lines | map('regex_replace', '^', inventory_hostname ~ ',') | list }}"
+
+    - name: Write CSV result on control node
+      copy:
+        dest: "{{ installapp_csv_path }}"
+        mode: "0644"
+        content: |
+          {% for host in ansible_play_hosts -%}
+          {% for row in hostvars[host].installapp_rows | default([]) -%}
+          {{ row }}
+          {% endfor -%}
+          {% endfor -%}
+      delegate_to: localhost
+      run_once: true
