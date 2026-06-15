@@ -19,18 +19,76 @@
       win_shell: |
         $ErrorActionPreference = "Stop"
         $targetAppName = "{{ target_app_name }}"
-        $registryPaths = @(
-          "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
-          "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+        $uninstallSubKey = "Software\Microsoft\Windows\CurrentVersion\Uninstall"
+
+        function ConvertTo-CsvField {
+          param([AllowNull()][string] $Value)
+
+          if ([string]::IsNullOrEmpty($Value)) {
+            return ""
+          }
+
+          if ($Value -match '[,"\r\n]') {
+            return '"' + ($Value -replace '"', '""') + '"'
+          }
+
+          return $Value
+        }
+
+        function Get-UninstallApp {
+          param(
+            [Microsoft.Win32.RegistryHive] $Hive,
+            [Microsoft.Win32.RegistryView] $View
+          )
+
+          try {
+            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Hive, $View)
+            $uninstallKey = $baseKey.OpenSubKey($uninstallSubKey)
+            if ($null -eq $uninstallKey) {
+              return
+            }
+
+            foreach ($subKeyName in $uninstallKey.GetSubKeyNames()) {
+              $appKey = $uninstallKey.OpenSubKey($subKeyName)
+              if ($null -eq $appKey) {
+                continue
+              }
+
+              $displayName = [string] $appKey.GetValue("DisplayName")
+              if ([string]::IsNullOrWhiteSpace($displayName)) {
+                continue
+              }
+
+              if ($displayName -like "*$targetAppName*") {
+                New-Object PSObject -Property @{
+                  Name = $displayName
+                  Version = [string] $appKey.GetValue("DisplayVersion")
+                }
+              }
+            }
+          } catch {
+            return
+          }
+        }
+
+        $registryTargets = @(
+          @{ Hive = [Microsoft.Win32.RegistryHive]::LocalMachine; View = [Microsoft.Win32.RegistryView]::Registry64 },
+          @{ Hive = [Microsoft.Win32.RegistryHive]::LocalMachine; View = [Microsoft.Win32.RegistryView]::Registry32 },
+          @{ Hive = [Microsoft.Win32.RegistryHive]::CurrentUser; View = [Microsoft.Win32.RegistryView]::Registry64 },
+          @{ Hive = [Microsoft.Win32.RegistryHive]::CurrentUser; View = [Microsoft.Win32.RegistryView]::Registry32 }
         )
 
-        $apps = Get-ItemProperty -Path $registryPaths -ErrorAction SilentlyContinue |
-          Where-Object { $_.DisplayName -like "*$targetAppName*" } |
-          Sort-Object DisplayName, DisplayVersion -Unique
+        $apps = @()
+        foreach ($target in $registryTargets) {
+          $apps += Get-UninstallApp -Hive $target.Hive -View $target.View
+        }
+
+        $apps = $apps |
+          Sort-Object Name, Version -Unique
 
         if ($apps) {
           $apps | ForEach-Object {
-            "{0},{1}" -f $_.DisplayName, $_.DisplayVersion
+            "{0},{1}" -f (ConvertTo-CsvField $_.Name), (ConvertTo-CsvField $_.Version)
           }
         } else {
           "none,none"
